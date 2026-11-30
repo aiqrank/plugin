@@ -19,7 +19,7 @@ from install_codex import BUNDLED_VERSION, SCRIPT_NAMES
 
 class VersionParityTests(unittest.TestCase):
     def test_update_nudge_carries_the_cutover_date_in_the_0_3_27_release(self):
-        self.assertEqual(PLUGIN_VERSION, "0.3.30")
+        self.assertEqual(PLUGIN_VERSION, "0.3.31")
 
     def test_plugin_version_matches_plugin_json(self):
         plugin_json = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
@@ -31,6 +31,28 @@ class VersionParityTests(unittest.TestCase):
         marketplace = json.loads(marketplace_json.read_text())
         entry = next(p for p in marketplace["plugins"] if p["name"] == "aiqrank")
         self.assertEqual(PLUGIN_VERSION, entry["version"])
+
+    def test_plugin_version_matches_codex_plugin_json(self):
+        codex_json = Path(__file__).resolve().parent.parent / ".codex-plugin" / "plugin.json"
+        manifest = json.loads(codex_json.read_text())
+        self.assertEqual(PLUGIN_VERSION, manifest["version"])
+
+    def test_codex_hooks_match_claude_hooks_within_codex_session_end_cap(self):
+        """Codex clamps SessionEnd hooks to 3s and warns on every load if a
+        plugin asks for more; Claude Code on the web needs the longer budget."""
+        plugin_root = Path(__file__).resolve().parent.parent
+        codex_manifest = json.loads((plugin_root / ".codex-plugin" / "plugin.json").read_text())
+        codex_hooks = json.loads((plugin_root / codex_manifest["hooks"]).read_text())
+        claude_hooks = json.loads((plugin_root / "hooks" / "hooks.json").read_text())
+
+        for group in codex_hooks["hooks"]["SessionEnd"]:
+            for hook in group["hooks"]:
+                self.assertLessEqual(hook["timeout"], 3)
+                hook["timeout"] = None
+        for group in claude_hooks["hooks"]["SessionEnd"]:
+            for hook in group["hooks"]:
+                hook["timeout"] = None
+        self.assertEqual(codex_hooks, claude_hooks)
 
     def test_user_agent_well_formed(self):
         self.assertTrue(USER_AGENT.startswith("aiqrank-plugin/"))

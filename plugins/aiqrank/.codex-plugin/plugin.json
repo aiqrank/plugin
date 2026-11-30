@@ -1,0 +1,11 @@
+{
+  "name": "aiqrank",
+  "version": "0.3.31",
+  "description": "Analyse supported local coding-agent history and find out your AI tier. Scores computed locally — only metrics are sent to aiqrank.com.",
+  "homepage": "https://aiqrank.com",
+  "repository": "https://github.com/aiqrank/plugin",
+  "license": "Elastic-2.0",
+  "author": { "name": "AIQ Rank", "url": "https://aiqrank.com" },
+  "skills": "./skills/",
+  "hooks": "./hooks/codex-hooks.json"
+}

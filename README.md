@@ -120,6 +120,13 @@ folders of any capitalization and for newer Codex builds that report tool output
 as structured text blocks. Authorship still requires a successful completion;
 failed, running, and ambiguous results earn no credit.
 
+## Codex hook review after 0.3.31
+
+Plugin 0.3.31 gives Codex its own hooks file, which stops the repeated
+"clamping SessionEnd hook timeout to 3s" warnings. Codex treats the moved hooks
+as new, so after updating it asks you once to review AIQ Rank's hooks. Approve
+them to keep the session-start notices and daily background upload running.
+
 ## Supported tools
 
 The plugin scans and scores activity from all of these tools in a single run:
