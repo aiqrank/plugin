@@ -833,6 +833,223 @@ class CodexModelEffortTests(unittest.TestCase):
         self.assertEqual(rollup["model_usage"], {"gpt-5.5": 2, "gpt-5-codex": 1})
         self.assertEqual(rollup["effort_usage"], {"high": 2, "medium": 1})
 
+def _zstd_compress(path: Path) -> Path | None:
+    """Compress `path` to `path.zst` like Codex does; None without an encoder."""
+    target = path.with_name(path.name + ".zst")
+    try:
+        from compression import zstd
+    except ImportError:
+        zstd = None
+    if zstd is not None:
+        target.write_bytes(zstd.compress(path.read_bytes()))
+    elif shutil.which("zstd"):
+        import subprocess
+        subprocess.run(["zstd", "-q", "--rm", "-o", str(target), str(path)], check=True)
+    else:
+        return None
+    path.unlink(missing_ok=True)
+    os.utime(target, (_FIXTURE_NOW, _FIXTURE_NOW))
+    return target
+
+
+def _zstd_available_for_tests() -> bool:
+    from scan_transcripts import _zstd_available
+    return _zstd_available()
+
+
+class CodexModernRolloutTests(unittest.TestCase):
+    """Newer Codex rollouts record user turns and MCP calls as
+    `event_msg` / `item_completed` items, and archived sessions move to
+    `~/.codex/archived_sessions/`."""
+
+    TS = "2026-04-20T12:00:00.000Z"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._time_patch = mock.patch("time.time", return_value=_FIXTURE_NOW)
+        self._time_patch.start()
+
+    def tearDown(self):
+        self._time_patch.stop()
+        shutil.rmtree(self.tmp)
+
+    def _write_rollout(self, relative_dir: str, session_id: str, events: list[dict]) -> Path:
+        path = self.tmp / relative_dir / f"rollout-2026-04-20T12-00-00-{session_id}.jsonl"
+        write_jsonl(path, events)
+        os.utime(path, (_FIXTURE_NOW, _FIXTURE_NOW))
+        return path
+
+    def _meta(self, session_id: str, source="vscode") -> dict:
+        return {"timestamp": self.TS, "type": "session_meta",
+                "payload": {"id": session_id, "source": source}}
+
+    def _item(self, item: dict) -> dict:
+        return {"timestamp": self.TS, "type": "event_msg",
+                "payload": {"type": "item_completed", "turn_id": "t1", "item": item}}
+
+    def _user_item(self, item_id: str, text: str) -> dict:
+        return self._item({"type": "UserMessage", "id": item_id,
+                           "content": [{"type": "text", "text": text, "text_elements": []}]})
+
+    def test_item_completed_user_messages_are_counted(self):
+        self._write_rollout("sessions/2026/04/20", "s1", [
+            self._meta("s1"),
+            self._user_item("u1", "add a readme"),
+            self._user_item("u2", "no, revert that change"),
+        ])
+        result = scan(codex_dir=self.tmp)
+        rollup = result["rollup"]
+
+        self.assertEqual(rollup["user_messages"], 2)
+        self.assertEqual(rollup["main_user_messages"], 2)
+        self.assertEqual(rollup["user_corrections"], 1)
+        self.assertEqual(rollup["messages"], 2)
+        self.assertEqual(rollup["max_messages_in_session"], 2)
+        self.assertNotIn("revert that change", json.dumps(result))
+
+    def test_subagent_session_prompts_are_not_user_messages(self):
+        self._write_rollout("sessions/2026/04/20", "guardian", [
+            self._meta("guardian", source={"subagent": {"other": "guardian"}}),
+            self._user_item("u1", "review this, do not approve"),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["sessions"], 1)
+        self.assertEqual(rollup["user_messages"], 0)
+        self.assertEqual(rollup["user_corrections"], 0)
+
+    def test_legacy_user_message_event_is_not_double_counted(self):
+        self._write_rollout("sessions/2026/04/20", "s1", [
+            self._meta("s1"),
+            {"timestamp": self.TS, "type": "event_msg",
+             "payload": {"type": "user_message", "message": "add a readme"}},
+            self._user_item("u1", "add a readme"),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["user_messages"], 1)
+
+    def test_resumed_session_counts_distinct_turns_in_both_formats(self):
+        agent_reply = {"timestamp": self.TS, "type": "event_msg",
+                       "payload": {"type": "agent_message", "message": "done"}}
+        self._write_rollout("sessions/2026/04/20", "s1", [
+            self._meta("s1"),
+            {"timestamp": self.TS, "type": "event_msg",
+             "payload": {"type": "user_message", "message": "continue"}},
+            agent_reply,
+            self._user_item("u1", "continue"),
+            agent_reply,
+            self._user_item("u2", "add tests"),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["user_messages"], 3)
+
+    def test_item_completed_mcp_call_inside_exec_counts_server(self):
+        self._write_rollout("sessions/2026/04/20", "s1", [
+            self._meta("s1"),
+            {"timestamp": self.TS, "type": "response_item",
+             "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "call-1",
+                         "input": "const r = await tools.mcp__granola__search({});"}},
+            self._item({"type": "McpToolCall", "id": "exec-1", "server": "granola",
+                        "tool": "search", "status": "completed", "arguments": {}}),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["mcp_server_counts"], {"granola": 1})
+        self.assertEqual(rollup["tool_name_counts"].get("mcp__granola__search"), 1)
+        # exec wrapper + one MCP completion; the nested call is not counted twice.
+        self.assertEqual(rollup["tool_calls"], 2)
+
+    def test_archived_sessions_are_scanned_once(self):
+        events = [self._meta("s1"), self._user_item("u1", "add a readme")]
+        self._write_rollout("sessions/2026/04/20", "s1", events)
+        self._write_rollout("archived_sessions", "s1", events)
+        self._write_rollout("archived_sessions", "s2", [
+            self._meta("s2"), self._user_item("u1", "add tests"),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["sessions"], 2)
+        self.assertEqual(rollup["user_messages"], 2)
+
+
+    def _write_compressed(self, relative_dir: str, session_id: str, text: str) -> Path:
+        path = self._write_rollout(relative_dir, session_id, [
+            self._meta(session_id), self._user_item("u1", text),
+        ])
+        target = _zstd_compress(path)
+        if target is None:
+            self.skipTest("no zstd encoder available")
+        return target
+
+    def test_compressed_rollouts_are_scanned(self):
+        self._write_compressed("sessions/2026/04/20", "s1", "add a readme")
+        self._write_compressed("archived_sessions", "s2", "add tests")
+        result = scan(codex_dir=self.tmp)
+
+        self.assertEqual(result["rollup"]["sessions"], 2)
+        self.assertEqual(result["rollup"]["user_messages"], 2)
+        self.assertEqual(result["completeness"]["status"], "complete")
+
+    def test_compressed_rollouts_use_zstd_cli_without_stdlib_decoder(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd CLI not installed")
+        self._write_compressed("sessions/2026/04/20", "s1", "add a readme")
+        with mock.patch("scan_transcripts._zstd_module", return_value=None):
+            rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["user_messages"], 1)
+
+    def test_compressed_and_plain_copy_of_a_session_count_once(self):
+        self._write_compressed("sessions/2026/04/20", "s1", "add a readme")
+        self._write_rollout("archived_sessions", "s1", [
+            self._meta("s1"), self._user_item("u1", "add a readme"),
+        ])
+        rollup = scan(codex_dir=self.tmp)["rollup"]
+
+        self.assertEqual(rollup["sessions"], 1)
+        self.assertEqual(rollup["user_messages"], 1)
+
+    def test_without_a_decoder_compressed_rollouts_are_skipped_and_reported(self):
+        self._write_compressed("sessions/2026/04/20", "s1", "add a readme")
+        self._write_rollout("sessions/2026/04/20", "s2", [
+            self._meta("s2"), self._user_item("u1", "add tests"),
+        ])
+        with mock.patch("scan_transcripts._zstd_available", return_value=False):
+            result = scan(codex_dir=self.tmp)
+
+        # The plain session shares the unreadable session's day, so the day is
+        # omitted rather than uploaded as a smaller replacement.
+        self.assertEqual(result["completeness"]["status"], "partial")
+        self.assertEqual(result["completeness"]["skipped_compressed"], 1)
+        self.assertIn("2026-04-20", result["completeness"]["omitted_dates"])
+        self.assertNotIn("2026-04-20", [row["date"] for row in result["daily"]])
+
+    def test_plain_copy_wins_over_undecodable_compressed_copy(self):
+        self._write_compressed("sessions/2026/04/20", "s1", "add a readme")
+        self._write_rollout("archived_sessions", "s1", [
+            self._meta("s1"), self._user_item("u1", "add a readme"),
+        ])
+        with mock.patch("scan_transcripts._zstd_available", return_value=False):
+            result = scan(codex_dir=self.tmp)
+
+        self.assertEqual(result["completeness"]["status"], "complete")
+        self.assertEqual(result["rollup"]["user_messages"], 1)
+
+
+    def test_corrupt_compressed_rollout_fails_closed(self):
+        if not _zstd_available_for_tests():
+            self.skipTest("no zstd decoder available")
+        path = self.tmp / "sessions/2026/04/20/rollout-2026-04-20T12-00-00-bad.jsonl.zst"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"not zstd data")
+        os.utime(path, (_FIXTURE_NOW, _FIXTURE_NOW))
+
+        result = scan(codex_dir=self.tmp)
+
+        self.assertEqual(result["completeness"]["status"], "failed")
+        self.assertEqual(result["daily"], [])
 
 if __name__ == "__main__":
     unittest.main()

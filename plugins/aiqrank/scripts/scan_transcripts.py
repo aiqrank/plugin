@@ -68,13 +68,16 @@ Python stdlib only (no third-party dependencies).
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -2391,7 +2394,6 @@ def scan_codex(
     if not codex_dir.exists():
         return None
 
-    sessions_root = codex_dir / "sessions"
     now_ts = now_ts or time.time()
     cutoff_ts = now_ts - (window_days * 86400)
     cutoff_date = datetime.fromtimestamp(cutoff_ts).date()
@@ -2413,47 +2415,79 @@ def scan_codex(
     incomplete_dates: set[date] = set()
     unlocalizable_failures = 0
     failure_count = 0
+    skipped_compressed = 0
+    zstd_available = _zstd_available()
 
-    if sessions_root.is_dir():
+    # Archiving moves a rollout under the same file name (which embeds the
+    # session id), and Codex later compresses it to `<name>.zst`, so the name
+    # without `.zst` dedupes a session seen in several places.
+    rollout_paths: dict[str, Path] = {}
+    for root in (codex_dir / "sessions", codex_dir / "archived_sessions"):
+        if not root.is_dir():
+            continue
         try:
-            rollout_paths = list(sessions_root.rglob("rollout-*.jsonl"))
+            for pattern in ("rollout-*.jsonl", "rollout-*.jsonl.zst"):
+                for rollout_path in root.rglob(pattern):
+                    key = rollout_path.name.removesuffix(".zst")
+                    current = rollout_paths.get(key)
+                    # Prefer a readable plain copy over a compressed one.
+                    if current is None or (
+                        current.suffix == ".zst" and rollout_path.suffix != ".zst"
+                    ):
+                        rollout_paths[key] = rollout_path
         except OSError:
-            rollout_paths = []
             unlocalizable_failures += 1
             failure_count += 1
 
-        for rollout_path in sorted(rollout_paths):
-            try:
-                if rollout_path.stat().st_mtime < effective_cutoff:
-                    continue
-            except OSError:
+    for rollout_path in sorted(rollout_paths.values()):
+        try:
+            mtime = rollout_path.stat().st_mtime
+        except OSError:
+            unlocalizable_failures += 1
+            failure_count += 1
+            continue
+        if mtime < effective_cutoff:
+            continue
+        if rollout_path.suffix == ".zst" and not zstd_available:
+            # Rows are replacement upserts: omit every date the unreadable
+            # session may cover (its start through its last write) so the
+            # server keeps those days instead of receiving smaller totals.
+            skipped_compressed += 1
+            start = _codex_rollout_start_date(rollout_path.name)
+            if start is None:
                 unlocalizable_failures += 1
                 failure_count += 1
                 continue
-            outcome = process_codex_session(
-                rollout_path,
-                daily,
-                intervals_by_day,
-                command_verbs_by_day,
-                unknown_event_types,
-                seen_mcp_completions,
-                planning_diagnostics=planning_diagnostics,
-            )
-            incomplete_dates.update(outcome["incomplete_dates"])
-            unlocalizable_failures += outcome["unlocalizable_failures"]
-            failure_count += outcome["failure_count"]
-            for d, identities in outcome["launches_by_day"].items():
-                unique_launches = identities - seen_launches
-                seen_launches.update(unique_launches)
-                launches_by_day.setdefault(d, set()).update(unique_launches)
-            for d, activity in outcome["activity_by_day"].items():
-                for item in activity:
-                    identity = item[2]
-                    current = activity_by_identity.get(identity)
-                    if current is None or abs(item[0] - item[1]) < abs(
-                        current[1][0] - current[1][1]
-                    ):
-                        activity_by_identity[identity] = (d, item)
+            end = datetime.fromtimestamp(mtime).date()
+            day = max(start, cutoff_date)
+            while day <= end:
+                incomplete_dates.add(day)
+                day += timedelta(days=1)
+            continue
+        outcome = process_codex_session(
+            rollout_path,
+            daily,
+            intervals_by_day,
+            command_verbs_by_day,
+            unknown_event_types,
+            seen_mcp_completions,
+            planning_diagnostics=planning_diagnostics,
+        )
+        incomplete_dates.update(outcome["incomplete_dates"])
+        unlocalizable_failures += outcome["unlocalizable_failures"]
+        failure_count += outcome["failure_count"]
+        for d, identities in outcome["launches_by_day"].items():
+            unique_launches = identities - seen_launches
+            seen_launches.update(unique_launches)
+            launches_by_day.setdefault(d, set()).update(unique_launches)
+        for d, activity in outcome["activity_by_day"].items():
+            for item in activity:
+                identity = item[2]
+                current = activity_by_identity.get(identity)
+                if current is None or abs(item[0] - item[1]) < abs(
+                    current[1][0] - current[1][1]
+                ):
+                    activity_by_identity[identity] = (d, item)
 
     for d, launch_ids in launches_by_day.items():
         if launch_ids:
@@ -2516,8 +2550,59 @@ def scan_codex(
             "status": completeness_status,
             "omitted_dates": sorted(d.isoformat() for d in incomplete_dates),
             "failure_count": failure_count,
+            "skipped_compressed": skipped_compressed,
         },
     }
+
+
+_CODEX_ROLLOUT_DATE_RE = re.compile(r"^rollout-(\d{4}-\d{2}-\d{2})T")
+
+
+def _codex_rollout_start_date(name: str) -> date | None:
+    """Local start date embedded in a rollout file name, or None."""
+    match = _CODEX_ROLLOUT_DATE_RE.match(name)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def _zstd_module():
+    """Python 3.14+ stdlib zstd, or None on older interpreters."""
+    try:
+        from compression import zstd
+    except ImportError:
+        return None
+    return zstd
+
+
+def _zstd_available() -> bool:
+    return _zstd_module() is not None or shutil.which("zstd") is not None
+
+
+def _open_codex_rollout(path: Path):
+    """Open a rollout as text, decompressing `.jsonl.zst` in memory.
+
+    Decode failures raise OSError so callers treat them like read errors.
+    """
+    if path.suffix != ".zst":
+        return path.open("r")
+    zstd = _zstd_module()
+    decode_errors = (subprocess.CalledProcessError, UnicodeDecodeError) + (
+        (zstd.ZstdError,) if zstd is not None else ()
+    )
+    try:
+        if zstd is not None:
+            raw = zstd.decompress(path.read_bytes())
+        else:
+            raw = subprocess.run(
+                ["zstd", "-dcq", "--", str(path)], capture_output=True, check=True
+            ).stdout
+        return io.StringIO(raw.decode("utf-8"))
+    except decode_errors as exc:
+        raise OSError(f"cannot decompress {path.name}") from exc
 
 
 def process_codex_session(
@@ -2569,7 +2654,7 @@ def process_codex_session(
     def parsed_events(*, record_parse_failures: bool):
         nonlocal failure_count, read_errors, unlocalizable_failures
         try:
-            fh = path.open("r")
+            fh = _open_codex_rollout(path)
         except OSError:
             read_errors += 1
             return
@@ -2643,6 +2728,11 @@ def process_codex_session(
 
     seen_direct_calls: set[str] = set()
     seen_activity_events: set[str] = set()
+    subagent_session = False
+    # (is_item_form, text) of the last counted user turn with no agent reply
+    # since. A transitional rollout may record one turn as both a legacy
+    # `user_message` and an `item_completed` UserMessage; the pair counts once.
+    last_user_turn: tuple[bool, str] | None = None
     skill_candidates: list[tuple[date, dict, str]] = []
 
     for ordinal, event, d, ts in parsed_events(record_parse_failures=False):
@@ -2660,7 +2750,14 @@ def process_codex_session(
             payload = {}
         p_type = payload.get("type")
 
-        if ev_type == "session_meta" or ev_type == "compacted":
+        if ev_type == "session_meta":
+            # Subagent rollouts (spawned agents, guardian reviewers) carry
+            # agent-written prompts in the user role, not human turns.
+            source = payload.get("source")
+            subagent_session = isinstance(source, dict) and "subagent" in source
+            continue
+
+        if ev_type == "compacted":
             continue
 
         if ev_type == "turn_context":
@@ -2675,9 +2772,17 @@ def process_codex_session(
             continue
 
         if ev_type == "event_msg":
-            if p_type == "user_message":
-                text = payload.get("message")
-                if isinstance(text, str) and text:
+            user_item = _codex_completed_item(payload, "UserMessage")
+            if p_type == "user_message" or user_item is not None:
+                text = payload.get("message") if user_item is None else _codex_item_text(user_item)
+                if not isinstance(text, str) or not text:
+                    continue
+                turn = (user_item is not None, text)
+                if last_user_turn == (not turn[0], text):
+                    last_user_turn = None
+                    continue
+                last_user_turn = turn
+                if not subagent_session:
                     bucket["user_messages"] += 1
                     bucket["main_user_messages"] += 1
                     bucket["messages"] += 1
@@ -2685,6 +2790,9 @@ def process_codex_session(
                     if _CORRECTION_RE.search(text[:_CORRECTION_SCAN_PREFIX]):
                         bucket["user_corrections"] += 1
                 continue
+
+            if p_type == "agent_message" or _codex_completed_item(payload, "AgentMessage"):
+                last_user_turn = None
 
             if p_type == "agent_message":
                 bucket["messages"] += 1
@@ -2739,14 +2847,15 @@ def process_codex_session(
                         launches_by_day.setdefault(activity_date, set()).add(identity)
                 continue
 
-            if p_type == "mcp_tool_call_end":
-                identity = payload.get("call_id")
+            mcp_item = _codex_completed_item(payload, "McpToolCall")
+            if p_type == "mcp_tool_call_end" or mcp_item is not None:
+                identity = payload.get("call_id") if mcp_item is None else mcp_item.get("id")
                 if not isinstance(identity, str) or not identity:
                     identity = f"mcp-event-{ordinal}"
                 if identity in seen_mcp_completions:
                     continue
                 seen_mcp_completions.add(identity)
-                invocation = payload.get("invocation")
+                invocation = payload.get("invocation") if mcp_item is None else mcp_item
                 if isinstance(invocation, dict):
                     server = invocation.get("server")
                     tool = invocation.get("tool")
@@ -3050,6 +3159,28 @@ def _apply_codex_tool_effects(
             bucket["custom_mcp_config_writes"] += 1
         elif target_path.endswith("/.mcp.json") or target_path.endswith("/mcp.json"):
             bucket["custom_mcp_config_writes"] += 1
+
+
+def _codex_completed_item(payload: dict, item_type: str) -> dict | None:
+    """Return a newer-rollout `item_completed` item of the given type."""
+    if payload.get("type") != "item_completed":
+        return None
+    item = payload.get("item")
+    if isinstance(item, dict) and item.get("type") == item_type:
+        return item
+    return None
+
+
+def _codex_item_text(item: dict) -> str:
+    """Join the text parts of an `item_completed` UserMessage."""
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        part["text"]
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+    )
 
 
 def _codex_malformed_line_date(line: str) -> date | None:

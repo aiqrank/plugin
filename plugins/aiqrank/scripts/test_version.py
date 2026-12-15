@@ -19,7 +19,7 @@ from install_codex import BUNDLED_VERSION, SCRIPT_NAMES
 
 class VersionParityTests(unittest.TestCase):
     def test_update_nudge_carries_the_cutover_date_in_the_0_3_27_release(self):
-        self.assertEqual(PLUGIN_VERSION, "0.3.31")
+        self.assertEqual(PLUGIN_VERSION, "0.3.32")
 
     def test_plugin_version_matches_plugin_json(self):
         plugin_json = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
@@ -36,6 +36,17 @@ class VersionParityTests(unittest.TestCase):
         codex_json = Path(__file__).resolve().parent.parent / ".codex-plugin" / "plugin.json"
         manifest = json.loads(codex_json.read_text())
         self.assertEqual(PLUGIN_VERSION, manifest["version"])
+
+    def test_codex_hooks_path_is_pinned_to_keep_user_hook_trust(self):
+        codex_json = Path(__file__).resolve().parent.parent / ".codex-plugin" / "plugin.json"
+        manifest = json.loads(codex_json.read_text())
+        self.assertEqual(
+            manifest["hooks"],
+            "./hooks/codex-hooks.json",
+            "Codex keys hook trust by hooks file path; moving or renaming this "
+            "file makes every installed user's AIQ Rank hooks untrusted, and "
+            "Codex skips them until each user re-approves. Keep the path.",
+        )
 
     def test_codex_hooks_match_claude_hooks_within_codex_session_end_cap(self):
         """Codex clamps SessionEnd hooks to 3s and warns on every load if a
