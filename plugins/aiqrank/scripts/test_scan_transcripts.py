@@ -2697,6 +2697,7 @@ class CodexOrchestrationTests(unittest.TestCase):
         self.assertEqual([row["date"] for row in result["daily"]], ["2026-04-20"])
         self.assertEqual(result["completeness"], {
             "status": "partial", "omitted_dates": ["2026-04-19"], "failure_count": 1,
+            "skipped_compressed": 0,
         })
 
     def test_unlocalizable_malformed_record_aborts_codex_source(self):

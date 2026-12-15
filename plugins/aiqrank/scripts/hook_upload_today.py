@@ -344,11 +344,14 @@ def _run(logger: logging.Logger) -> None:
             source: _extract_source_intervals(claude_metrics, source)
             for source in INLINE_SCAN_SOURCES
         }
-        combined_daily = _build_combined_daily(
-            claude_intervals,
-            codex_intervals,
-            cowork_intervals,
-            extra_intervals=inline_source_intervals.values(),
+        combined_daily = _drop_incomplete_codex_dates(
+            _build_combined_daily(
+                claude_intervals,
+                codex_intervals,
+                cowork_intervals,
+                extra_intervals=inline_source_intervals.values(),
+            ),
+            claude_metrics,
         )
 
         success = _post_by_source(
@@ -611,6 +614,23 @@ def _is_too_many_sources_body(body: dict | None) -> bool:
 def _is_unknown_combined_source_error(err: urllib.error.HTTPError) -> bool:
     """Backwards-compatible wrapper kept for tests; prefer `_is_unknown_source_error`."""
     return _is_unknown_source_error(err, "combined")
+
+
+def _drop_incomplete_codex_dates(combined_daily: list, full_scan) -> list:
+    """Drop combined rows whose Codex intervals are missing or incomplete.
+
+    Combined rows are replacement upserts; a peak computed without Codex
+    sessions would overwrite the true cross-tool peak for that day.
+    """
+    by_source = full_scan.get("by_source") if isinstance(full_scan, dict) else None
+    codex = by_source.get("codex") if isinstance(by_source, dict) else None
+    completeness = codex.get("completeness") if isinstance(codex, dict) else None
+    if not isinstance(completeness, dict):
+        return combined_daily
+    if completeness.get("status") == "failed":
+        return []
+    omitted = set(completeness.get("omitted_dates") or [])
+    return [row for row in combined_daily if row.get("date") not in omitted]
 
 
 def _build_combined_daily(

@@ -653,6 +653,24 @@ class HookUploadTests(unittest.TestCase):
         self.assertEqual(combined_daily[0]["metrics"]["max_concurrent_sessions"], 4)
         self.assertEqual(combined_daily[0]["date"], "2026-04-19")
 
+    def test_combined_rows_skip_incomplete_codex_dates(self):
+        """Combined rows replace server rows, so a day whose Codex data is
+        omitted (or a failed Codex scan) must not upload a Codex-less peak."""
+        combined = [
+            {"date": "2026-04-18", "metrics": {"max_concurrent_sessions": 2}},
+            {"date": "2026-04-19", "metrics": {"max_concurrent_sessions": 3}},
+        ]
+
+        def scan(status, omitted):
+            return {"by_source": {"codex": {"completeness": {
+                "status": status, "omitted_dates": omitted, "failure_count": 0}}}}
+
+        drop = self.mod._drop_incomplete_codex_dates
+        self.assertEqual(drop(combined, scan("partial", ["2026-04-19"])), combined[:1])
+        self.assertEqual(drop(combined, scan("failed", [])), [])
+        self.assertEqual(drop(combined, scan("complete", [])), combined)
+        self.assertEqual(drop(combined, {"by_source": {}}), combined)
+
     def test_combined_source_omitted_when_no_intervals(self):
         """If neither scanner emits intervals (legacy behavior), no combined
         source row appears in the payload — the server's claude_code score
