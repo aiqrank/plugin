@@ -2416,6 +2416,78 @@ def content_to_text(content) -> str:
 # --- Codex scanner ----------------------------------------------------------
 
 
+_CODEX_MCP_SERVER_HEADER_RE = re.compile(
+    r'^\s*\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$'
+)
+
+
+def _codex_mcp_server_names(config_path: Path) -> set[str]:
+    """Normalized names of `[mcp_servers.<name>]` tables in Codex's
+    `config.toml`. Read by header line, not a TOML parser, so it works on
+    every supported Python; sub-tables such as `[mcp_servers.<name>.env]`
+    do not match. A missing or unreadable file contributes nothing."""
+    try:
+        lines = config_path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    names: set[str] = set()
+    for line in lines:
+        match = _CODEX_MCP_SERVER_HEADER_RE.match(line)
+        if match:
+            label = _normalize_codex_label(match.group(1) or match.group(2))
+            if label:
+                names.add(label)
+    return names
+
+
+def _enumerate_codex_config_surfaces(
+    codex_dir: Path,
+    session_cwds: set[Path],
+    mcp_servers_used: set[str],
+) -> tuple[int, int]:
+    """Codex counterpart of `_enumerate_config_surfaces`. Returns
+    `(built, used)` for:
+
+      * the user-level `~/.codex/AGENTS.md`, used when any session ran
+      * `AGENTS.md` in each in-window session cwd, used (the session ran there)
+      * each `[mcp_servers.<name>]` in `~/.codex/config.toml`, used when that
+        server appears in `mcp_server_counts`
+      * each `~/.codex/rules/*.rules` file, used when any session ran
+
+    Only called when the window has activity. Only the two integers leave the
+    machine.
+    """
+    def exists(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError:
+            return False
+
+    built = used = 0
+    for present in (
+        [exists(codex_dir / "AGENTS.md")]
+        + [exists(cwd / "AGENTS.md") for cwd in session_cwds]
+    ):
+        built += present
+        used += present
+
+    servers = _codex_mcp_server_names(codex_dir / "config.toml")
+    built += len(servers)
+    used += len(servers & mcp_servers_used)
+
+    try:
+        rules = [
+            entry for entry in (codex_dir / "rules").iterdir()
+            if entry.suffix == ".rules" and entry.is_file()
+        ]
+    except OSError:
+        rules = []
+    built += len(rules)
+    used += len(rules)
+
+    return min(built, MAX_CONFIG_SURFACES), min(used, MAX_CONFIG_SURFACES)
+
+
 def scan_codex(
     codex_dir: Path,
     window_days: int = DEFAULT_WINDOW_DAYS,
@@ -2451,6 +2523,7 @@ def scan_codex(
     ] = {}
     seen_launches: set[str] = set()
     seen_mcp_completions: set[str] = set()
+    session_cwds: set[Path] = set()
     incomplete_dates: set[date] = set()
     unlocalizable_failures = 0
     failure_count = 0
@@ -2513,6 +2586,7 @@ def scan_codex(
             planning_diagnostics=planning_diagnostics,
         )
         incomplete_dates.update(outcome["incomplete_dates"])
+        session_cwds.update(outcome["cwds"])
         unlocalizable_failures += outcome["unlocalizable_failures"]
         failure_count += outcome["failure_count"]
         for d, identities in outcome["launches_by_day"].items():
@@ -2568,6 +2642,19 @@ def scan_codex(
         )
 
     daily = _window_active_daily(daily, cutoff_date, _has_activity)
+    if daily:
+        mcp_servers_used = {
+            server
+            for metrics in daily.values()
+            for server in metrics.get("mcp_server_counts") or {}
+        }
+        built, used = _enumerate_codex_config_surfaces(
+            codex_dir, session_cwds, mcp_servers_used
+        )
+        target = daily[max(daily)]
+        target["config_surfaces_built"] = built
+        target["config_surfaces_used"] = used
+        target["customization_measurement_version"] = CUSTOMIZATION_MEASUREMENT_VERSION
     daily_list = [
         {"date": d.isoformat(), "metrics": m} for d, m in sorted(daily.items())
     ]
@@ -2686,6 +2773,7 @@ def process_codex_session(
             "failure_count": 1,
             "launches_by_day": {},
             "activity_by_day": {},
+            "cwds": set(),
         }
 
     read_errors = 0
@@ -2763,11 +2851,13 @@ def process_codex_session(
             "failure_count": failure_count + 1,
             "launches_by_day": {},
             "activity_by_day": {},
+            "cwds": set(),
         }
 
     seen_direct_calls: set[str] = set()
     seen_activity_events: set[str] = set()
     subagent_session = False
+    session_cwds: set[Path] = set()
     # (is_item_form, text) of the last counted user turn with no agent reply
     # since. A transitional rollout may record one turn as both a legacy
     # `user_message` and an `item_completed` UserMessage; the pair counts once.
@@ -2794,6 +2884,9 @@ def process_codex_session(
             # agent-written prompts in the user role, not human turns.
             source = payload.get("source")
             subagent_session = isinstance(source, dict) and "subagent" in source
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                session_cwds.add(Path(cwd))
             continue
 
         if ev_type == "compacted":
@@ -3072,6 +3165,7 @@ def process_codex_session(
         "failure_count": failure_count,
         "launches_by_day": launches_by_day,
         "activity_by_day": activity_by_day,
+        "cwds": session_cwds,
     }
 
 
