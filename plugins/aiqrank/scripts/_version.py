@@ -1,2 +1,2 @@
-PLUGIN_VERSION = "0.3.32"
+PLUGIN_VERSION = "0.3.33"
 USER_AGENT = f"aiqrank-plugin/{PLUGIN_VERSION} (+https://aiqrank.com)"
