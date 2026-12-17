@@ -265,6 +265,10 @@ _PEAK_FIELDS = (
 # measured surfaces", the same way `planning_measurement_version` does for
 # planning. Legacy rows read as 0 and keep the write-count scoring.
 CUSTOMIZATION_MEASUREMENT_VERSION = 1
+# Mirrors the server's `@plausibility_max_config_surfaces`: a day reporting
+# more is rejected whole, so report the bound instead of losing the day.
+# Scoring saturates far below it (reference 50 used surfaces).
+MAX_CONFIG_SURFACES = 500
 # Paired, same-local-date instruction mutations; relative basenames qualify.
 # Independent of the durable configuration snapshot's measurement version.
 INSTRUCTION_WRITES_MEASUREMENT_VERSION = 1
@@ -2155,11 +2159,16 @@ def _local_claude_skills(home: Path) -> set[str]:
     NOT appear in `skill_counts` via the Skill tool path (that path captures
     plugin-namespaced skills like `compound-engineering:ce-plan`).
 
-    Returns a set of bare names, or an empty set if `~/.claude/skills/` is
-    missing or unreadable. Excludes the aiqrank self-skill.
+    Standalone slash commands (`~/.claude/commands/<name>.md`) are included
+    too: they are invoked the same way and would otherwise never reach
+    `skill_counts`, so `_enumerate_config_surfaces` could not mark them used.
+
+    Returns a set of bare names, or an empty set if neither directory is
+    present or readable. Excludes the aiqrank self-skill.
     """
-    skills_dir = home / "skills"
-    return _enumerate_skill_dir(skills_dir)
+    return _enumerate_skill_dir(home / "skills") | _enumerate_md_names(
+        home / "commands"
+    )
 
 
 def _project_local_claude_skills(home: Path) -> set[str]:
@@ -2168,8 +2177,9 @@ def _project_local_claude_skills(home: Path) -> set[str]:
 
     For each project dir under `<home>/projects/`, extracts the real cwd from
     the first transcript event that has one, then enumerates
-    `<cwd>/.claude/skills/<name>/SKILL.md`. Returns the union across all
-    visited projects.
+    `<cwd>/.claude/skills/<name>/SKILL.md` plus standalone slash commands at
+    `<cwd>/.claude/commands/<name>.md`. Returns the union across all visited
+    projects.
 
     Without this, slash-command invocations of project-local skills like
     `/prune-branches` are dropped at scan_transcripts.py's `local_skills`
@@ -2193,6 +2203,7 @@ def _project_local_claude_skills(home: Path) -> set[str]:
             continue
         seen_cwds.add(cwd)
         names |= _enumerate_skill_dir(cwd / ".claude" / "skills")
+        names |= _enumerate_md_names(cwd / ".claude" / "commands")
     return names
 
 
@@ -2240,6 +2251,23 @@ def _enumerate_md_names(dir_path: Path) -> set[str]:
     return names
 
 
+def _hook_events(settings_dir: Path) -> set[str]:
+    """Hook event names configured in `settings.json` / `settings.local.json`
+    directly in `settings_dir`. An event counts once however many files or
+    commands configure it; an event with an empty hook list does not count.
+    A missing or unparseable settings file contributes nothing."""
+    events: set[str] = set()
+    for name in ("settings.json", "settings.local.json"):
+        try:
+            data = json.loads((settings_dir / name).read_text())
+        except (OSError, ValueError):
+            continue
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks, dict):
+            events.update(event for event, entries in hooks.items() if entries)
+    return events
+
+
 def _enumerate_config_surfaces(
     homes: Iterable[Path],
     project_cwds: dict[Path, bool],
@@ -2256,9 +2284,11 @@ def _enumerate_config_surfaces(
       * a project MCP config (`.mcp.json`) per project
       * a custom subagent definition (`agents/<name>.md`)
       * a custom slash command (`commands/<name>.md`)
+      * a configured hook event in user or project settings
 
     A surface counts as *used* when the scan saw the thing it configures:
-    project-scoped surfaces when that project had transcripts in the window,
+    project-scoped surfaces (including project hooks) when that project had
+    transcripts in the window, user-level hooks when any project did,
     subagents when the name appears in `agent_type_counts`, and commands when
     the name appears in `skill_counts`.
 
@@ -2286,10 +2316,19 @@ def _enumerate_config_surfaces(
     home_active = any(project_cwds.values())
     for home in homes:
         add(exists(home / "CLAUDE.md"), home_active)
+        for _event in _hook_events(home):
+            add(True, home_active)
 
+    # A session launched from `~` has a cwd whose `.claude` *is* a user home;
+    # its hooks were already counted at user scope above.
+    resolved_homes = {home.resolve() for home in homes}
     for cwd, active in project_cwds.items():
         add(exists(cwd / "CLAUDE.md") or exists(cwd / "AGENTS.md"), active)
         add(exists(cwd / ".mcp.json"), active)
+        project_settings = cwd / ".claude"
+        if project_settings.resolve() not in resolved_homes:
+            for _event in _hook_events(project_settings):
+                add(True, active)
 
     # Subagents and slash commands are name-addressable, so their usage is
     # checked per name rather than per project.
@@ -2304,7 +2343,7 @@ def _enumerate_config_surfaces(
     for name in {n for d in command_dirs for n in _enumerate_md_names(d)}:
         add(True, name in command_names_used)
 
-    return built, used
+    return min(built, MAX_CONFIG_SURFACES), min(used, MAX_CONFIG_SURFACES)
 
 
 def _extract_cwd_from_project(project_dir: Path) -> Path | None:
