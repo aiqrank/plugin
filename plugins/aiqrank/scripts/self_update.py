@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Apply a pending AIQ Rank update, then report the plugin root to scan from.
 
-`upload_metrics.py` records the version the server advertises after each
-successful upload (`check_update.record_latest_version`). When that recorded
-version is newer than this bundle, the skill runs this script instead of
-printing a command for the user to run themselves.
+The skill runs this before scanning. It asks the server for the current plugin
+version and updates when that is newer than this bundle, so the first run after
+a release already scans with the new scripts. If the server can't be reached it
+uses the version `upload_metrics.py` recorded after the last upload.
 
 The update path is engine-specific:
 
@@ -25,12 +25,13 @@ the user sees the manual command, which is the pre-auto-update behaviour.
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -40,6 +41,7 @@ from check_update import (
     STALE_VERSION_PATH,
     _read_stale_version,
     _version_tuple,
+    record_latest_version,
 )
 
 # Written for the skill's later steps to read. Kept under the user-owned config
@@ -47,11 +49,13 @@ from check_update import (
 # scripts of its choosing.
 PLUGIN_ROOT_PATH = CONFIG_DIR / "plugin_root"
 
+DEFAULT_BASE_URL = "https://aiqrank.com"
 REPO_RAW_BASE = "https://raw.githubusercontent.com/aiqrank/plugin"
 CLAUDE_CACHE = Path.home() / ".claude" / "plugins" / "cache" / "aiqrank" / "aiqrank"
 CODEX_CACHE = Path.home() / ".codex" / "plugins" / "cache" / "aiqrank" / "aiqrank"
 CODEX_MANAGED_ROOT = Path.home() / ".aiqrank"
 _UPDATE_TIMEOUT = 180
+_VERSION_CHECK_TIMEOUT = 5
 _MANUAL_CLAUDE = (
     "claude plugin marketplace update aiqrank && claude plugin update aiqrank@aiqrank"
 )
@@ -61,6 +65,7 @@ _PLUGIN_VERSION_RE = re.compile(r"PLUGIN_VERSION\s*=\s*[\"']([^\"']+)[\"']")
 
 def main() -> int:
     engine = detect_engine()
+    refresh_latest_version()
     pending = pending_version()
 
     if pending is not None:
@@ -97,6 +102,10 @@ def detect_engine() -> str:
         return "codex"
     if claude_compat_root:
         return "claude"
+    # Claude Code doesn't pass the plugin root to shell commands, but it does set
+    # CLAUDECODE. Without this, having Codex installed would pick its copy.
+    if os.environ.get("CLAUDECODE") and _newest_cached(CLAUDE_CACHE):
+        return "claude"
     if (CODEX_MANAGED_ROOT / "scripts").is_dir() or _newest_cached(CODEX_CACHE):
         return "codex"
     return "claude"
@@ -110,6 +119,18 @@ def _is_codex_plugin_root(root: str) -> bool:
     except ValueError:
         return False
     return "plugins" in parts[codex_index + 1 :]
+
+
+def refresh_latest_version() -> None:
+    """Record the version the server advertises now, if it answers."""
+    base_url = os.environ.get("AIQRANK_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    body = _fetch(f"{base_url}/api/plugin/version", timeout=_VERSION_CHECK_TIMEOUT)
+    try:
+        response = json.loads(body or b"{}")
+    except ValueError:
+        return
+    if isinstance(response, dict):
+        record_latest_version(response.get("latest_plugin_version"))
 
 
 def pending_version() -> str | None:
@@ -172,12 +193,12 @@ def _update_codex(version: str) -> bool:
     return _run([sys.executable, "-", "--base", base], stdin=source)
 
 
-def _fetch(url: str) -> bytes | None:
+def _fetch(url: str, *, timeout: int = 30) -> bytes | None:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
-    except (urllib.error.URLError, OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
