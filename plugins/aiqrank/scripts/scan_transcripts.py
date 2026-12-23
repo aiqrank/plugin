@@ -1916,6 +1916,22 @@ def process_session(
                         latest_per_day[d] = ts
 
                 if event.get("type") == "assistant":
+                    # Extended-thinking blocks, matching the Codex
+                    # `reasoning_blocks` counter. Subagents count: this is
+                    # work produced. Only the block type is inspected —
+                    # thinking text is never read, stored, or uploaded.
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "thinking":
+                                bucket["reasoning_blocks"] += 1
+
+                    # Reasoning-effort label (`low`/`medium`/`high`/...). Main
+                    # sessions only, like `model_usage`: a subagent inherits
+                    # its effort, so the user didn't choose it.
+                    if is_main:
+                        _increment_label_dict(bucket, "effort_usage", event.get("effort"))
+
                     usage = msg.get("usage") or {}
                     if isinstance(usage, dict):
                         ti = int(usage.get("input_tokens") or 0)
@@ -2087,6 +2103,13 @@ def process_session(
                                 )
                                 if reason:
                                     planning_exclusions.setdefault(d, set()).add(reason)
+                            # Successful file mutations, matching the Codex
+                            # `file_changes` counter. Subagent writes count:
+                            # like `reasoning_blocks` this is work produced,
+                            # not a setting the user chose (`effort_usage`).
+                            if succeeded:
+                                bucket["file_changes"] += 1
+
                             if succeeded and isinstance(target_path, str) and target_path:
                                 skill_name = _authored_skill_name_from_path(target_path)
                                 if skill_name and skill_name not in bucket["authored_skill_names"]:
@@ -2935,8 +2958,8 @@ def process_codex_session(
             continue
 
         if ev_type == "turn_context":
-            _increment_codex_dict(bucket, "model_usage", payload.get("model"))
-            _increment_codex_dict(bucket, "effort_usage", payload.get("effort"))
+            _increment_label_dict(bucket, "model_usage", payload.get("model"))
+            _increment_label_dict(bucket, "effort_usage", payload.get("effort"))
             collaboration_mode = payload.get("collaboration_mode")
             if (
                 isinstance(collaboration_mode, dict)
@@ -3175,7 +3198,7 @@ def process_codex_session(
             skill_name = _codex_skill_name(skill_path)
             if skill_name and skill_name not in skill_names_seen:
                 skill_names_seen.add(skill_name)
-                _increment_codex_dict(_bucket(daily, d), "skill_counts", skill_name)
+                _increment_label_dict(_bucket(daily, d), "skill_counts", skill_name)
 
     for d in days_seen:
         bucket = _bucket(daily, d)
@@ -3234,13 +3257,13 @@ def _apply_codex_tool_effects(
         return
     bucket["tool_calls"] += 1
     bucket["main_tool_calls"] += 1
-    _increment_codex_dict(bucket, "tool_name_counts", name)
+    _increment_label_dict(bucket, "tool_name_counts", name)
 
     if name.startswith("mcp__"):
         parts = name.split("__")
         server = parts[1] if len(parts) >= 3 else ""
         if server:
-            _increment_codex_dict(bucket, "mcp_server_counts", server)
+            _increment_label_dict(bucket, "mcp_server_counts", server)
 
     if name == "spawn_agent":
         days_with_orchestration.add(d)
@@ -3248,7 +3271,7 @@ def _apply_codex_tool_effects(
 
         agent_type = _codex_arg(payload, "agent_type")
         if isinstance(agent_type, str) and agent_type:
-            _increment_codex_dict(bucket, "agent_type_counts", agent_type)
+            _increment_label_dict(bucket, "agent_type_counts", agent_type)
 
     elif name == "wait_agent":
         targets = _codex_arg(payload, "targets")
@@ -3386,7 +3409,7 @@ def _normalize_codex_label(value) -> str:
     return label[:CODEX_MAX_LABEL_LENGTH]
 
 
-def _increment_codex_dict(bucket: dict, field: str, raw_label, amount: int = 1) -> None:
+def _increment_label_dict(bucket: dict, field: str, raw_label, amount: int = 1) -> None:
     label = _normalize_codex_label(raw_label)
     if not label:
         return
