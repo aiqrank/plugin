@@ -761,6 +761,7 @@ def scan(
     # them. Only an already-active day is stamped, never a fabricated one.
     agent_names_used: set[str] = set()
     command_names_used: set[str] = set()
+    mcp_servers_used: set[str] = set()
     for source_daily in (
         daily_by_source[SOURCE_CLAUDE_CODE],
         daily_by_source[SOURCE_COWORK],
@@ -768,9 +769,10 @@ def scan(
         for metrics in source_daily.values():
             agent_names_used.update(metrics.get("agent_type_counts") or {})
             command_names_used.update(metrics.get("skill_counts") or {})
+            mcp_servers_used.update(metrics.get("mcp_server_counts") or {})
 
     surfaces_built, surfaces_used = _enumerate_config_surfaces(
-        homes, project_cwds, agent_names_used, command_names_used
+        homes, project_cwds, agent_names_used, command_names_used, mcp_servers_used
     )
     for source_daily in (
         daily_by_source[SOURCE_CLAUDE_CODE],
@@ -2268,11 +2270,36 @@ def _hook_events(settings_dir: Path) -> set[str]:
     return events
 
 
+def _claude_json_mcp_servers(config_path: Path) -> set[str]:
+    """Names of MCP servers registered in `~/.claude.json`, where
+    `claude mcp add` stores user-scope (top level) and local-scope (per
+    project) servers. Names are sanitized the way Claude Code writes them into
+    `mcp__<server>__<tool>`. Only names are read: server entries can hold
+    credentials. A missing or unparseable file contributes nothing."""
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    scopes = [data]
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        scopes.extend(p for p in projects.values() if isinstance(p, dict))
+    names: set[str] = set()
+    for scope in scopes:
+        servers = scope.get("mcpServers")
+        if isinstance(servers, dict):
+            names.update(re.sub(r"[^A-Za-z0-9_-]", "_", name) for name in servers)
+    return names
+
+
 def _enumerate_config_surfaces(
     homes: Iterable[Path],
     project_cwds: dict[Path, bool],
     agent_names_used: set[str],
     command_names_used: set[str],
+    mcp_servers_used: set[str] = frozenset(),
 ) -> tuple[int, int]:
     """Count configuration surfaces present on disk, and the subset exercised
     in this scan's window. Returns `(built, used)`.
@@ -2282,6 +2309,7 @@ def _enumerate_config_surfaces(
       * a project instruction file (`CLAUDE.md` / `AGENTS.md`) per project,
         plus the user-level `~/.claude/CLAUDE.md`
       * a project MCP config (`.mcp.json`) per project
+      * an MCP server registered in `~/.claude.json` (user or local scope)
       * a custom subagent definition (`agents/<name>.md`)
       * a custom slash command (`commands/<name>.md`)
       * a configured hook event in user or project settings
@@ -2289,8 +2317,9 @@ def _enumerate_config_surfaces(
     A surface counts as *used* when the scan saw the thing it configures:
     project-scoped surfaces (including project hooks) when that project had
     transcripts in the window, user-level hooks when any project did,
-    subagents when the name appears in `agent_type_counts`, and commands when
-    the name appears in `skill_counts`.
+    subagents when the name appears in `agent_type_counts`, commands when the
+    name appears in `skill_counts`, and `~/.claude.json` servers when the name
+    appears in `mcp_server_counts`.
 
     Only the two integers leave the machine — never a path, project name, or
     file body. `project_cwds` maps each project working directory to whether
@@ -2342,6 +2371,12 @@ def _enumerate_config_surfaces(
         add(True, name in agent_names_used)
     for name in {n for d in command_dirs for n in _enumerate_md_names(d)}:
         add(True, name in command_names_used)
+
+    mcp_servers = {
+        n for home in homes for n in _claude_json_mcp_servers(home.parent / ".claude.json")
+    }
+    for name in mcp_servers:
+        add(True, name in mcp_servers_used)
 
     return min(built, MAX_CONFIG_SURFACES), min(used, MAX_CONFIG_SURFACES)
 
