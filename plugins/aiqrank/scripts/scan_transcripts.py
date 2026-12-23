@@ -1895,6 +1895,13 @@ def process_session(
                         _bucket(daily, d)["queue_events"] += 1
                     continue
 
+                # Everything else that isn't a user or assistant record is
+                # bookkeeping (API request logs, titles, attachments). Many
+                # carry no timestamp, so counting them inflated messages and
+                # piled them onto the file's mtime date.
+                if event_type not in ("user", "assistant"):
+                    continue
+
                 bucket = _bucket(daily, d)
                 bucket["messages"] += 1
                 msgs_per_day[d] = msgs_per_day.get(d, 0) + 1
