@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-BUNDLED_VERSION = "0.3.36"
+BUNDLED_VERSION = "0.3.37"
 MANIFEST_NAME = "managed_artifacts.json"
 
 # Hashes of every released version of each managed file, so an on-disk copy
@@ -66,7 +66,8 @@ KNOWN_BUNDLED_HASHES = {
     "scripts/self_update.py": {
         "1234fde483c3679939478e4ada7f97472fced192a830220f99caa9f046250a02",  # 0.3.16-0.3.18
         "86311991afa77716f043be17d56c8f1415c57be7ad4256e3a96b046e88d79df6",  # 0.3.20-0.3.21
-        "707fa2e4f82d42be769756af6e606f801daaf58d1df79456987e18918d6febc3",  # 0.3.22+
+        "707fa2e4f82d42be769756af6e606f801daaf58d1df79456987e18918d6febc3",  # 0.3.22-0.3.36
+        "07183b530ed1f1cfd004a3d7f419639201ec2a0748c2b6c2eae2f78fdf1d5680",  # 0.3.37+
     },
     "scripts/scan_agent_runtimes.py": {
         "f7085abc9a1bee6934927d78a2db5c8b091adb813c6ab17c159b92a9b62c5f1e",  # 0.3.23+
